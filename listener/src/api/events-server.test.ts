@@ -52,9 +52,12 @@ function makeRequest(
   });
 }
 
+let trackedServers: http.Server[] = [];
+
 function startServer(options: Parameters<typeof createEventsServer>[0]): Promise<http.Server> {
   return new Promise((resolve) => {
     const server = createEventsServer(options);
+    trackedServers.push(server);
     server.listen(0, '127.0.0.1', () => resolve(server));
   });
 }
@@ -63,16 +66,19 @@ function closeServer(server: http.Server): Promise<void> {
   return new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
 }
 
+afterEach(async () => {
+  await Promise.all(
+    trackedServers.map((s) => closeServer(s).catch(() => {}))
+  );
+  trackedServers = [];
+});
+
 describe('GET /health', () => {
   let server: http.Server;
 
   beforeEach(() => {
     jest.clearAllMocks();
     (eventRegistry.count as jest.Mock).mockReturnValue(5);
-  });
-
-  afterEach(async () => {
-    if (server) await closeServer(server);
   });
 
   it('returns 200 and status ok when all services are healthy', async () => {
@@ -208,10 +214,6 @@ describe('GET /api/events', () => {
     (eventRegistry.count as jest.Mock).mockReturnValue(1);
   });
 
-  afterEach(async () => {
-    if (server) await closeServer(server);
-  });
-
   it('returns events list', async () => {
     server = await startServer(BASE_OPTIONS);
     const { status, body } = await makeRequest(server, '/api/events');
@@ -224,10 +226,6 @@ describe('GET /api/events', () => {
 
 describe('unknown routes', () => {
   let server: http.Server;
-
-  afterEach(async () => {
-    if (server) await closeServer(server);
-  });
 
   it('returns 404 for unknown path', async () => {
     server = await startServer(BASE_OPTIONS);

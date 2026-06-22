@@ -7,6 +7,8 @@ import logger from '../utils/logger';
 import { generateRequestId } from '../utils/request-id';
 import { RateLimitConfig } from '../types';
 import { RateLimiter } from './rate-limiter';
+import { tracer } from '../utils/tracing';
+import { SpanStatusCode, context, propagation, trace } from '@opentelemetry/api';
 
 export interface EventsServerOptions {
   port: number;
@@ -38,51 +40,75 @@ interface HealthResponse {
 const HEALTH_TIMEOUT_MS = 5000;
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Health check timed out')), ms)
-    ),
-  ]);
+  let timeoutId: NodeJS.Timeout | undefined;
+  
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error('Health check timed out')), ms);
+  });
+
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timeoutId) clearTimeout(timeoutId);
+  });
 }
 
 export async function checkStellarRpc(rpcUrl: string): Promise<ServiceHealth> {
-  const start = Date.now();
-  try {
-    const server = new StellarSDK.rpc.Server(rpcUrl);
-    await withTimeout(server.getHealth(), HEALTH_TIMEOUT_MS);
-    return { status: 'ok', latencyMs: Date.now() - start };
-  } catch (err) {
-    return {
-      status: 'error',
-      latencyMs: Date.now() - start,
-      detail: err instanceof Error ? err.message : String(err),
-    };
-  }
+  return tracer.startActiveSpan('stellar.rpc.check_health', async (span) => {
+    const start = Date.now();
+    try {
+      span.setAttribute('rpc.url', rpcUrl);
+      const server = new StellarSDK.rpc.Server(rpcUrl);
+      await withTimeout(server.getHealth(), HEALTH_TIMEOUT_MS);
+      span.setStatus({ code: SpanStatusCode.OK });
+      return { status: 'ok', latencyMs: Date.now() - start } as ServiceHealth;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: errMsg });
+      span.recordException(err instanceof Error ? err : new Error(errMsg));
+      return {
+        status: 'error',
+        latencyMs: Date.now() - start,
+        detail: errMsg,
+      } as ServiceHealth;
+    } finally {
+      span.end();
+    }
+  });
 }
 
 export async function checkDiscord(webhookUrl: string): Promise<ServiceHealth> {
-  const start = Date.now();
-  try {
-    const response = await withTimeout(
-      fetch(webhookUrl, { method: 'GET' }),
-      HEALTH_TIMEOUT_MS
-    );
-    if (response.ok) {
-      return { status: 'ok', latencyMs: Date.now() - start };
+  return tracer.startActiveSpan('discord.webhook.check_health', async (span) => {
+    const start = Date.now();
+    try {
+      const safeUrl = webhookUrl.split('/Webhooks/')[0] + '/Webhooks/***';
+      span.setAttribute('discord.webhook_url', safeUrl);
+
+      const response = await withTimeout(
+        fetch(webhookUrl, { method: 'GET' }),
+        HEALTH_TIMEOUT_MS
+      );
+      if (response.ok) {
+        span.setStatus({ code: SpanStatusCode.OK });
+        return { status: 'ok', latencyMs: Date.now() - start } as ServiceHealth;
+      }
+      span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${response.status}` });
+      return {
+        status: 'error',
+        latencyMs: Date.now() - start,
+        detail: `HTTP ${response.status}`,
+      } as ServiceHealth;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: errMsg });
+      span.recordException(err instanceof Error ? err : new Error(errMsg));
+      return {
+        status: 'error',
+        latencyMs: Date.now() - start,
+        detail: errMsg,
+      } as ServiceHealth;
+    } finally {
+      span.end();
     }
-    return {
-      status: 'error',
-      latencyMs: Date.now() - start,
-      detail: `HTTP ${response.status}`,
-    };
-  } catch (err) {
-    return {
-      status: 'error',
-      latencyMs: Date.now() - start,
-      detail: err instanceof Error ? err.message : String(err),
-    };
-  }
+  });
 }
 
 async function buildHealthResponse(options: EventsServerOptions): Promise<HealthResponse> {
@@ -123,6 +149,8 @@ export function createEventsServer(options: EventsServerOptions): http.Server {
   const rateLimiter = options.rateLimit ? new RateLimiter(options.rateLimit) : undefined;
 
   const server = http.createServer((req, res) => {
+    const extractedContext = propagation.extract(context.active(), req.headers);
+
     const requestId = generateRequestId();
     const startTime = Date.now();
 
@@ -137,183 +165,234 @@ export function createEventsServer(options: EventsServerOptions): http.Server {
       return;
     }
 
-    const executeRoute = () => {
-      if (req.method === 'GET' && req.url === '/health') {
-        buildHealthResponse(options).then((health) => {
-          const httpStatus = health.status === 'error' ? 503 : 200;
-          res.writeHead(httpStatus, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(health));
-        }).catch((err) => {
-          logger.error('Health check failed unexpectedly', { error: err });
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ status: 'error', detail: 'Internal health check failure' }));
-        });
-        return;
+    const spanName = `http.${req.method?.toLowerCase() ?? 'request'} ${req.url?.split('?')[0] ?? '/'}`;
+    const httpSpan = tracer.startSpan(spanName, {
+      attributes: {
+        'http.method': req.method,
+        'http.url': req.url,
+        'request.id': requestId,
       }
+    }, extractedContext);
 
-      if (req.method === 'GET' && req.url?.startsWith('/api/events')) {
-        const url = new URL(req.url, 'http://localhost');
-        const limitParam = url.searchParams.get('limit');
-        const limit = limitParam ? parseInt(limitParam, 10) : undefined;
-
-        logger.info('Handling GET /api/events', {
-          requestId,
-          limit: limit ?? 'all',
-        });
-
-        const events =
-          limit !== undefined && !Number.isNaN(limit)
-            ? eventRegistry.getEvents(limit)
-            : eventRegistry.getEvents();
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            count: eventRegistry.count(),
-            events,
-          })
-        );
-
-        logger.info('GET /api/events complete', {
-          requestId,
-          returned: events.length,
-          durationMs: Date.now() - startTime,
-        });
-        return;
+    const endSpanWithStatus = (statusCode: number) => {
+      httpSpan.setAttribute('http.status_code', statusCode);
+      if (statusCode >= 500) {
+        httpSpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP Status ${statusCode}` });
+      } else {
+        httpSpan.setStatus({ code: SpanStatusCode.OK });
       }
-
-      // Schedule notification endpoint
-      if (req.method === 'POST' && req.url === '/api/schedule') {
-        if (!options.notificationAPI) {
-          res.writeHead(503, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Scheduler not enabled' }));
-          return;
-        }
-
-        let body = '';
-        req.on('data', (chunk) => {
-          body += chunk.toString();
-        });
-
-        req.on('end', async () => {
-          try {
-            const data = JSON.parse(body);
-            
-            // Validate required fields
-            if (!data.executeAt || !data.payload || !data.targetRecipient) {
-              res.writeHead(400, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: 'Missing required fields: executeAt, payload, targetRecipient' }));
-              return;
-            }
-
-            const notificationId = await options.notificationAPI!.scheduleNotification({
-              payload: data.payload,
-              notificationType: data.notificationType || NotificationType.DISCORD,
-              targetRecipient: data.targetRecipient,
-              executeAt: new Date(data.executeAt),
-              maxRetries: data.maxRetries,
-              priority: data.priority,
-              eventId: data.eventId,
-              contractAddress: data.contractAddress,
-              metadata: data.metadata,
-            });
-
-            res.writeHead(201, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ id: notificationId }));
-
-            logger.info('Notification scheduled via API', {
-              requestId,
-              notificationId,
-              executeAt: data.executeAt,
-            });
-          } catch (error) {
-            logger.error('Failed to schedule notification', { error, requestId });
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: (error as Error).message }));
-          }
-        });
-        return;
-      }
-
-      // Get scheduler statistics endpoint
-      if (req.method === 'GET' && req.url === '/api/schedule/stats') {
-        if (!options.notificationAPI) {
-          res.writeHead(503, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Scheduler not enabled' }));
-          return;
-        }
-
-        options.notificationAPI.getStatistics()
-          .then((stats) => {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify(stats));
-          })
-          .catch((error) => {
-            logger.error('Failed to get scheduler stats', { error, requestId });
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: (error as Error).message }));
-          });
-        return;
-      }
-
-      // Get specific notification endpoint
-      if (req.method === 'GET' && req.url?.startsWith('/api/schedule/')) {
-        if (!options.notificationAPI) {
-          res.writeHead(503, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Scheduler not enabled' }));
-          return;
-        }
-
-        const id = parseInt(req.url.split('/').pop() || '', 10);
-        if (isNaN(id)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Invalid notification ID' }));
-          return;
-        }
-
-        options.notificationAPI.getNotification(id)
-          .then((notification) => {
-            if (!notification) {
-              res.writeHead(404, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: 'Notification not found' }));
-              return;
-            }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify(notification));
-          })
-          .catch((error) => {
-            logger.error('Failed to get notification', { error, requestId, id });
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: (error as Error).message }));
-          });
-        return;
-      }
-
-      logger.warn('Unhandled request', {
-        requestId,
-        method: req.method,
-        url: req.url,
-      });
-
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Not found' }));
+      httpSpan.end();
     };
 
-    if (rateLimiter && req.url?.startsWith('/api/')) {
-      rateLimiter.handle(req, res, requestId)
-        .then((allowed) => {
-          if (allowed) {
-            executeRoute();
+    context.with(trace.setSpan(extractedContext, httpSpan), () => {
+      const executeRoute = () => {
+        if (req.method === 'GET' && req.url === '/health') {
+          buildHealthResponse(options).then((health) => {
+            const httpStatus = health.status === 'error' ? 503 : 200;
+            res.writeHead(httpStatus, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(health));
+            endSpanWithStatus(httpStatus);
+          }).catch((err) => {
+            logger.error('Health check failed unexpectedly', { error: err });
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ status: 'error', detail: 'Internal health check failure' }));
+            httpSpan.recordException(err instanceof Error ? err : new Error(String(err)));
+            endSpanWithStatus(500);
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && req.url?.startsWith('/api/events')) {
+          const url = new URL(req.url, 'http://localhost');
+          const limitParam = url.searchParams.get('limit');
+          const limit = limitParam ? parseInt(limitParam, 10) : undefined;
+
+          logger.info('Handling GET /api/events', {
+            requestId,
+            limit: limit ?? 'all',
+          });
+
+          const events =
+            limit !== undefined && !Number.isNaN(limit)
+              ? eventRegistry.getEvents(limit)
+              : eventRegistry.getEvents();
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              count: eventRegistry.count(),
+              events,
+            })
+          );
+
+          logger.info('GET /api/events complete', {
+            requestId,
+            returned: events.length,
+            durationMs: Date.now() - startTime,
+          });
+          endSpanWithStatus(200);
+          return;
+        }
+
+        if (req.method === 'POST' && req.url === '/api/schedule') {
+          if (!options.notificationAPI) {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Scheduler not enabled' }));
+            endSpanWithStatus(503);
+            return;
           }
-        })
-        .catch((err) => {
-          logger.error('Rate limiter execution error', { error: err, requestId });
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Internal server error' }));
+
+          let body = '';
+          req.on('data', (chunk) => {
+            body += chunk.toString();
+          });
+
+          req.on('end', () => {
+            tracer.startActiveSpan('db.schedule_notification_tx', async (dbSpan) => {
+              try {
+                const data = JSON.parse(body);
+                
+                if (!data.executeAt || !data.payload || !data.targetRecipient) {
+                  res.writeHead(400, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ error: 'Missing required fields: executeAt, payload, targetRecipient' }));
+                  dbSpan.setStatus({ code: SpanStatusCode.ERROR, message: 'Missing fields' });
+                  endSpanWithStatus(400);
+                  return;
+                }
+
+                dbSpan.setAttribute('notification.type', data.notificationType || 'DISCORD');
+                dbSpan.setAttribute('notification.target', data.targetRecipient);
+
+                const notificationId = await options.notificationAPI!.scheduleNotification({
+                  payload: data.payload,
+                  notificationType: data.notificationType || NotificationType.DISCORD,
+                  targetRecipient: data.targetRecipient,
+                  executeAt: new Date(data.executeAt),
+                  maxRetries: data.maxRetries,
+                  priority: data.priority,
+                  eventId: data.eventId,
+                  contractAddress: data.contractAddress,
+                  metadata: data.metadata,
+                });
+
+                res.writeHead(201, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ id: notificationId }));
+
+                logger.info('Notification scheduled via API', {
+                  requestId,
+                  notificationId,
+                  executeAt: data.executeAt,
+                });
+                dbSpan.setStatus({ code: SpanStatusCode.OK });
+                endSpanWithStatus(201);
+              } catch (error) {
+                logger.error('Failed to schedule notification', { error, requestId });
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: (error as Error).message }));
+                dbSpan.recordException(error as Error);
+                dbSpan.setStatus({ code: SpanStatusCode.ERROR, message: (error as Error).message });
+                endSpanWithStatus(500);
+              } finally {
+                dbSpan.end();
+              }
+            });
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && req.url === '/api/schedule/stats') {
+          if (!options.notificationAPI) {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Scheduler not enabled' }));
+            endSpanWithStatus(503);
+            return;
+          }
+
+          options.notificationAPI.getStatistics()
+            .then((stats) => {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify(stats));
+              endSpanWithStatus(200);
+            })
+            .catch((error) => {
+              logger.error('Failed to get scheduler stats', { error, requestId });
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: (error as Error).message }));
+              httpSpan.recordException(error);
+              endSpanWithStatus(500);
+            });
+          return;
+        }
+
+        if (req.method === 'GET' && req.url?.startsWith('/api/schedule/')) {
+          if (!options.notificationAPI) {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Scheduler not enabled' }));
+            endSpanWithStatus(503);
+            return;
+          }
+
+          const id = parseInt(req.url.split('/').pop() || '', 10);
+          if (isNaN(id)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid notification ID' }));
+            endSpanWithStatus(400);
+            return;
+          }
+
+          options.notificationAPI.getNotification(id)
+            .then((notification) => {
+              if (!notification) {
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Notification not found' }));
+                endSpanWithStatus(404);
+                return;
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify(notification));
+              endSpanWithStatus(200);
+            })
+            .catch((error) => {
+              logger.error('Failed to get notification', { error, requestId, id });
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: (error as Error).message }));
+              httpSpan.recordException(error);
+              endSpanWithStatus(500);
+            });
+          return;
+        }
+
+        logger.warn('Unhandled request', {
+          requestId,
+          method: req.method,
+          url: req.url,
         });
-    } else {
-      executeRoute();
-    }
+
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not found' }));
+        endSpanWithStatus(404);
+      };
+
+      if (rateLimiter && req.url?.startsWith('/api/')) {
+        rateLimiter.handle(req, res, requestId)
+          .then((allowed) => {
+            if (allowed) {
+              executeRoute();
+            } else {
+              endSpanWithStatus(429);
+            }
+          })
+          .catch((err) => {
+            logger.error('Rate limiter execution error', { error: err, requestId });
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Internal server error' }));
+            httpSpan.recordException(err instanceof Error ? err : new Error(String(err)));
+            endSpanWithStatus(500);
+          });
+      } else {
+        executeRoute();
+      }
+    });
   });
 
   if (rateLimiter) {
